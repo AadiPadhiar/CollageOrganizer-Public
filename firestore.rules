@@ -1,0 +1,189 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function uid() {
+      return request.auth.uid;
+    }
+
+    function eventDoc(eventId) {
+      return get(/databases/$(database)/documents/events/$(eventId)).data;
+    }
+
+    function isMemberOf(e) {
+      return signedIn()
+        && (e.hostId == uid() || uid() in e.guestIds);
+    }
+
+    function isMember(eventId) {
+      return isMemberOf(eventDoc(eventId));
+    }
+
+    function eventHasEnded(eventId) {
+      return eventDoc(eventId).endAt is timestamp
+        && request.time >= eventDoc(eventId).endAt;
+    }
+
+    function eventHasNotEnded(eventId) {
+      return eventDoc(eventId).endAt is timestamp
+        && request.time < eventDoc(eventId).endAt;
+    }
+
+    function usedPhotos(eventId, userId) {
+      let usagePath = /databases/$(database)/documents/events/$(eventId)/photoUsage/$(userId);
+      return exists(usagePath) ? get(usagePath).data.usedCount : 0;
+    }
+
+    match /events/{eventId} {
+      // Only the host and guests can read.
+      // Also allows the "my events" OR query.
+      allow read: if isMemberOf(resource.data);
+
+      // Create: you must be the host, start with no guests,
+      // and write the code doc in the same batch.
+      allow create: if signedIn()
+        && request.resource.data.hostId == uid()
+        && request.resource.data.id == eventId
+        && request.resource.data.guestIds.size() == 0
+        && request.resource.data.code is string
+        && getAfter(
+          /databases/$(database)/documents/eventCodes/$(request.resource.data.code)
+        ).data.eventId == eventId;
+
+      // Host can edit, but cannot change who owns it or its code,
+      // and cannot list themselves as a guest.
+      allow update: if signedIn()
+        && resource.data.hostId == uid()
+        && request.resource.data.hostId == resource.data.hostId
+        && request.resource.data.code == resource.data.code
+        && !(uid() in request.resource.data.guestIds);
+
+      // Joining: a non-member may only add their own id to guestIds
+      // and change nothing else.
+      allow update: if signedIn()
+        && resource.data.hostId != uid()
+        && !(uid() in resource.data.guestIds)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['guestIds'])
+        && request.resource.data.guestIds.size() == resource.data.guestIds.size() + 1
+        && request.resource.data.guestIds.hasAll(resource.data.guestIds)
+        && uid() in request.resource.data.guestIds;
+
+      allow delete: if signedIn() && resource.data.hostId == uid();
+
+      match /photos/{photoId} {
+        // Own photos are visible immediately; the shared album opens at event end.
+        allow read: if isMember(eventId)
+          && (resource.data.uploaderId == uid() || eventHasEnded(eventId));
+
+        // Uploads are only allowed before the event ends.
+        // The photo and photoUsage documents must be written atomically.
+        allow create: if isMember(eventId)
+          && eventHasNotEnded(eventId)
+          && request.resource.data.keys().hasOnly(
+            ['id', 'downloadUrl', 'uploaderId', 'countsTowardAllowance']
+          )
+          && request.resource.data.id == photoId
+          && request.resource.data.uploaderId == uid()
+          && request.resource.data.downloadUrl is string
+          && request.resource.data.countsTowardAllowance == true
+          && getAfter(
+            /databases/$(database)/documents/events/$(eventId)/photoUsage/$(uid())
+          ).data.lastPhotoId == photoId
+          && getAfter(
+            /databases/$(database)/documents/events/$(eventId)/photoUsage/$(uid())
+          ).data.usedCount == usedPhotos(eventId, uid()) + 1;
+
+        allow update: if false;
+
+        // Before event end, uploaders can remove their own photos with a refund.
+        // After event end, only the host can remove photos; usage stays unchanged.
+        allow delete: if isMember(eventId)
+          && (
+            (eventHasEnded(eventId) && eventDoc(eventId).hostId == uid())
+            || (
+              eventHasNotEnded(eventId)
+              && resource.data.uploaderId == uid()
+              && (
+                resource.data.get('countsTowardAllowance', false) == false
+                || (
+                  getAfter(
+                    /databases/$(database)/documents/events/$(eventId)/photoUsage/$(uid())
+                  ).data.lastPhotoId == photoId
+                  && getAfter(
+                    /databases/$(database)/documents/events/$(eventId)/photoUsage/$(uid())
+                  ).data.usedCount == usedPhotos(eventId, uid()) - 1
+                )
+              )
+            )
+          );
+      }
+
+      match /photoUsage/{userId} {
+        function validUpload() {
+          let photoPath = /databases/$(database)/documents/events/$(eventId)/photos/$(request.resource.data.lastPhotoId);
+
+          return userId == uid()
+            && eventHasNotEnded(eventId)
+            && request.resource.data.usedCount == usedPhotos(eventId, userId) + 1
+            && request.resource.data.usedCount <= eventDoc(eventId).photoCount
+            && !exists(photoPath)
+            && getAfter(photoPath).data.uploaderId == userId
+            && getAfter(photoPath).data.countsTowardAllowance == true;
+        }
+
+        function validRemoval() {
+          let photoPath = /databases/$(database)/documents/events/$(eventId)/photos/$(request.resource.data.lastPhotoId);
+
+          return userId == uid()
+            && eventHasNotEnded(eventId)
+            && request.resource.data.usedCount == usedPhotos(eventId, userId) - 1
+            && exists(photoPath)
+            && get(photoPath).data.uploaderId == userId
+            && get(photoPath).data.get('countsTowardAllowance', false) == true
+            && getAfter(photoPath) == null;
+        }
+
+        allow get: if isMember(eventId)
+          && (userId == uid() || eventDoc(eventId).hostId == uid());
+
+        allow list: if false;
+
+        // Uploads must happen before the event ends.
+        // Refunds are only available before the event ends.
+        allow create, update: if isMember(eventId)
+          && request.resource.data.keys().hasOnly(['usedCount', 'lastPhotoId'])
+          && request.resource.data.usedCount is int
+          && request.resource.data.usedCount >= 0
+          && request.resource.data.lastPhotoId is string
+          && (validUpload() || validRemoval());
+
+        allow delete: if false;
+      }
+    }
+
+    // Join codes: look up one exact code at a time.
+    // Listing is not allowed.
+    match /eventCodes/{code} {
+      allow get: if signedIn();
+
+      allow list: if false;
+
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['eventId'])
+        && getAfter(
+          /databases/$(database)/documents/events/$(request.resource.data.eventId)
+        ).data.hostId == uid();
+
+      allow update: if false;
+
+      allow delete: if signedIn()
+        && eventDoc(resource.data.eventId).hostId == uid();
+    }
+
+    // Any path not matched above is denied by default.
+  }
+}
